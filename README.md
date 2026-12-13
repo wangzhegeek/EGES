@@ -1,199 +1,105 @@
-# update 2025.3 重构项目，更新到Pytorch新版本
+# EGES (Enhanced Graph Embedding with Side Information) — v2 重构版
 
-# EGES (Enhanced Graph Embedding with Side Information)
+按 KDD'18 论文《Billion-scale Commodity Embedding for E-commerce Recommendation in Alibaba》正确实现的 EGES，纯 PyTorch（**不再依赖 torch_geometric / torch-cluster**）。
 
-这是一个基于PyTorch实现的EGES（Enhanced Graph Embedding with Side Information）模型。该模型通过结合图结构和节点的侧信息来学习更好的节点表示。
+## v2 修复的核心问题
 
-## 功能特点
+旧实现（已归档至 `legacy/`）存在以下致命 bug：
 
-- 支持单GPU和多GPU分布式训练
-- 集成了Node2Vec随机游走采样
-- 支持节点侧信息的融合
-- 实现了高效的数据加载和批处理
-- 提供了嵌入可视化功能
-- 支持模型checkpointing和结果保存
-- 新增流式数据处理功能，适用于推荐系统场景
-
-## 环境要求
-
-- Python 3.7+
-- PyTorch 1.8+
-- CUDA (推荐用于GPU训练)
-- PyTorch Geometric (用于图数据处理)
+| 问题 | 旧代码行为 | v2 行为 |
+|------|------------|---------|
+| 注意力输入错误 | `MLP(arange(F))` 用常量算注意力 → 所有商品共享同一组权重 | `a_v = softmax(MLP(concat(h_v^0..h_v^S)))`，按论文用商品自身嵌入拼接，**逐商品个性化** |
+| 侧信息未参与训练 | GPU 版只训 Node2Vec，侧信息嵌入从未收到梯度，导出时直接注入噪声 | 融合表示 `H_v = Σ a_j h_j` 端到端参与 SGNS 训练 |
+| 融合方式错误 | `node2vec_emb + feature_emb` 简单相加 | 论文的注意力加权求和（含商品自身嵌入 h⁰） |
+| ID 空间混用 | 原始 sku_id 直接索引内部节点表，靠 clamp 兜底 | 严格区分原始 ID 与内部索引，全程无 clamp |
+| 侧信息大 ID 直接查表 | `brand=9167` 查 `Embedding(len(set)+1)` 越界后 clamp 吞掉 | 全部重索引为 1..K，**0 号位保留给 UNK** |
+| 游走不是 node2vec | native 版 p/q 参数被忽略（均匀游走）；GPU 版依赖未安装的 torch-cluster | 双后端：`torch_cluster` GPU 游走（默认，约 1s）+ 纯 numpy 多进程兜底，正确支持 p/q 与边权 |
+| 流式训练失效 | 图增长后 state_dict 尺寸不匹配报错被 except 吞掉，每窗口都从零开始 | 增长表 + 显式拷贝旧节点权重，**真·热启动** |
+| 多卡不是真分布式 | 各进程独立训练 + 每 epoch 手动平均参数 | 标准 DDP（torchrun），DistributedSampler 切分样本、梯度自动同步 |
+| 其他 | BOM 头文件读不了、`np.save(dict)`、无效样本用默认值顶替、`--sync_gradients` 参数不存在 | `encoding='utf-8-sig'`、`np.savez` 结构化保存、无效样本在建图阶段剔除 |
 
 ## 安装
 
-1. 克隆仓库：
-```bash
-git clone [repository_url]
-cd EGES
-```
-
-2. 安装依赖：
 ```bash
 pip install -r requirements.txt
 ```
 
+## 使用
+
+```bash
+cd EGES
+```
+
+**单机训练：**
+
+```bash
+python scripts/run_single.py \
+    --data_path data/ --output_dir output/single \
+    --epochs 5 --embedding_dim 128 --gpu 0 --visualize
+```
+
+**多 GPU（标准 DDP，梯度同步）：**
+
+```bash
+torchrun --nproc_per_node=2 scripts/run_ddp.py \
+    --data_path data/ --output_dir output/ddp --epochs 5
+```
+
+**流式增量训练：**
+
+```bash
+python scripts/run_stream.py \
+    --data_path data/ --output_dir output/stream \
+    --time_interval 24 --save_interval 10 --epochs 1
+```
+
 ## 数据格式
 
-项目需要两个主要的输入文件：
+- `action_head.csv`（或 `--full_data` 用 `action.csv`）：`user_id, sku_id, action_time, module_id, type`
+- `jdata_product.csv`：`sku_id, brand, shop_id, cate, market_time`（**带 BOM 头，已按 utf-8-sig 处理**）
 
-1. `action_head.csv`：用户行为数据，包含以下列：
-   - user_id: 用户ID
-   - sku_id: 商品ID
-   - action_time: 行为时间
-   - module_id: 模块ID
-   - type: 行为类型
+会话切分规则：行为类型为 `cut_type`(默认2) 或与下一条行为间隔超过 `time_cut`(默认30分钟) 时切分。
 
-2. `jdata_product.csv`：商品侧信息数据，包含以下列：
-   - sku_id: 商品ID
-   - cate: 类别ID
-   - brand: 品牌ID
-   - shop_id: 店铺ID
-
-## 使用方法
-
-### 单GPU训练
-
-```bash
-python gpu_process/run_EGES.py \
-    --data_path ./data/ \
-    --output_dir ./output/single_gpu/ \
-    --epochs 2 \
-    --batch_size 128 \
-    --embedding_dim 128 \
-    --visualize
-```
-
-### 多GPU分布式训练
-
-```bash
-python gpu_process/run_EGES_multi_gpu.py \
-    --data_path ./data/ \
-    --output_dir ./output/multi_gpu/ \
-    --epochs 10 \
-    --batch_size 128 \
-    --gpus -1 \
-    --embedding_dim 128 \
-    --visualize
-```
-
-### 流式数据处理和训练
-
-新增流式处理功能，按时间戳划分数据进行增量训练，适用于推荐系统场景：
-
-```bash
-python gpu_process/stream_EGES.py \
-    --data_path ./data/ \
-    --output_dir ./output/streaming/ \
-    --time_interval 1 \
-    --save_interval 10 \
-    --epochs 1 \
-    --batch_size 128 \
-    --embedding_dim 128
-```
-
-### 主要参数说明
-
-#### 通用参数
-- `--data_path`: 数据文件路径
-- `--output_dir`: 输出目录
-- `--epochs`: 训练轮数
-- `--batch_size`: 批次大小
-- `--embedding_dim`: 嵌入维度
-- `--walk_length`: 随机游走长度
-- `--context_size`: 上下文窗口大小
-- `--walks_per_node`: 每个节点的游走次数
-- `--p`: 返回参数
-- `--q`: 进出参数
-- `--lr`: 学习率
-
-#### 多GPU训练参数
-- `--gpus`: 使用的GPU数量，-1表示使用所有可用GPU
-- `--sync_gradients`: 是否同步梯度（多GPU训练时）
-- `--sync_params`: 是否在每个epoch后同步模型参数（多GPU训练时）
-- `--visualize`: 是否可视化嵌入向量
-
-#### 流式处理参数
-- `--time_interval`: 时间窗口间隔(小时)
-- `--save_interval`: 每多少个窗口保存一次模型和嵌入
-- `--cpu`: 是否使用CPU进行训练(不指定则使用GPU)
-
-## 输出说明
-
-### 批量训练输出
-训练完成后，模型会在指定的输出目录下生成以下文件：
-
-1. `/checkpoints/`
-   - `model_final.pt`: 训练完成的模型权重
-
-2. `/embedding/`
-   - `node_embeddings.npy`: NumPy格式的节点嵌入
-   - `/plots/`: 嵌入可视化结果（如果启用可视化）
-     - `cate_dist.png`: 按类别分布的可视化
-     - `brand_dist.png`: 按品牌分布的可视化
-     - `shop_dist.png`: 按店铺分布的可视化
-
-### 流式处理输出
-流式处理会在指定的输出目录下生成以下文件：
-
-1. `/checkpoints/`
-   - `checkpoint_{window_count}_{time}.pt`: 定期保存的模型检查点
-   - `model_final.pt`: 最终的模型权重
-
-2. `/embeddings_{window_count}_{time}/embedding/`
-   - `node_embeddings.npy`: 定期保存的节点嵌入向量
-
-3. `/final_{timestamp}/`
-   - 流式处理结束时保存的最终模型和嵌入向量
-
-## 项目结构
+## 模型结构
 
 ```
-EGES/
-├── data/                     # 数据目录
-├── gpu_process/              # GPU训练相关代码
-│   ├── EGES_module.py        # EGES模型核心实现
-│   ├── run_EGES.py           # 单GPU训练脚本
-│   ├── run_EGES_multi_gpu.py # 多GPU训练脚本
-│   └── stream_EGES.py        # 流式数据处理实现
-├── native_process/           # CPU训练相关代码
-│   ├── EGES_model.py         # 原生EGES模型实现
-│   ├── run_EGES.py           # CPU训练脚本
-│   ├── walker.py             # 随机游走实现
-│   └── README.md             # CPU版本说明
-├── utils.py                  # 工具函数
-├── data_process.py           # 数据处理函数
-├── requirements.txt          # 项目依赖
-└── README.md                 # 项目说明
+H_v = Σ_j a_v[j] · h_v^(j),  a_v = softmax( MLP( [h_v^(0); h_v^(1); ...; h_v^(S)] ) )
+      ├── h^(0): 商品自身嵌入        └─ MLP: 2 层 Tanh→Softmax，逐商品个性化权重
+      ├── h^(1..S): cate / brand / shop 嵌入（0=UNK）
+      └─ 训练目标: 带负采样的 skip-gram（unigram^0.75 负采样表）
 ```
 
-## 版本说明
+## 随机游走后端
 
-1. **GPU单机版**: 使用PyTorch Geometric实现，支持高效的图数据处理和模型训练。
-2. **GPU多机多卡版**: 支持分布式训练，可以利用多台机器的多个GPU加速训练过程。
-3. **Native CPU版**: 使用原生PyTorch实现，适用于没有GPU资源的环境。
-4. **流式处理版**: 按时间戳划分数据，支持增量训练，适用于推荐系统场景。
+`--walker_backend` 可选：
 
-## 流式处理特点
+- **`pyg`（默认 auto 优先）**：`torch_cluster.random_walk`，GPU 执行，数万节点约 1 秒完成；边权通过"多重边展开"实现（权重 w 的边 → w 条平行边），展开量超过 1000 万条时自动整体缩放
+- **`numpy`**：纯 numpy 多进程（96 核机器表现良好），无额外依赖，语义与 pyg 后端一致（同样的 p/q 二阶偏置公式）
 
-- 按时间戳将数据划分为固定时间间隔（默认1小时）的窗口
-- 逐个处理时间窗口，增量更新图结构和模型
-- 定期保存模型检查点和嵌入向量
-- 支持通过Ctrl+C安全中断处理流程
-- 处理完所有数据或中断时，保存最终模型
+## 输出
 
-## 注意事项
+```
+output/<run>/
+├── checkpoints/model_final.pt    # 模型 + 节点表 + 侧信息词表
+├── embedding/
+│   ├── node_embeddings.npz       # node_ids / embeddings / mean_attention / feature_names
+│   ├── node_embeddings.txt       # 每行一个商品向量（与旧格式兼容）
+│   └── plots/                    # t-SNE 按 cate/brand/shop 上色（--visualize）
+└── loss_curve.png
+```
 
-1. 多GPU训练时，学习率会根据GPU数量自动调整
-2. 建议在使用多GPU训练时启用梯度同步（--sync_gradients）
-3. 可视化功能会消耗较多内存，对于大规模数据集可能需要调整batch_size
-4. 确保数据文件格式正确，且列名与要求一致
-5. 流式处理中的时间窗口大小需要根据数据特性和业务需求进行调整
+下游加载：
+
+```python
+from eges.utils import load_embeddings
+node_ids, embeddings = load_embeddings("output/single/embedding/node_embeddings.npz")
+```
+
+## 与旧代码的关系
+
+旧实现（`legacy/`）保留供对照参考，不再维护。v2 把"数据管道 / 游走 / 模型 / 训练 / 流式"拆成职责单一的模块，全程无静默 clamp 兜底、异常直接抛出而非吞掉、完整类型注解。
 
 ## 引用
-
-如果您使用了本项目的代码，请引用原始EGES论文：
 
 ```bibtex
 @inproceedings{wang2018billion,
