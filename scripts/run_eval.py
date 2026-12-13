@@ -69,6 +69,9 @@ def parse_args():
     p.add_argument("--window_size", type=int, default=5)
     p.add_argument("--walks_per_node", type=int, default=5)
     p.add_argument("--num_neg", type=int, default=5)
+    p.add_argument("--entropy_coef", type=float, default=0.0, help="注意力熵正则系数")
+    p.add_argument("--feat_dropout", type=float, default=0.0, help="侧信息 dropout 概率")
+    p.add_argument("--attention_temperature", type=float, default=1.0)
     p.add_argument("--batch_size", type=int, default=4096)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -92,6 +95,9 @@ def train_one(graph, args, device, label):
         attention_hidden=args.attention_hidden,
         lr=args.lr,
         num_neg=args.num_neg,
+        entropy_coef=args.entropy_coef,
+        feat_dropout=args.feat_dropout,
+        attention_temperature=args.attention_temperature,
         seed=args.seed,
         device=device,
     )
