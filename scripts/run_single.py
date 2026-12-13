@@ -35,6 +35,9 @@ def parse_args():
     p.add_argument("--embedding_dim", type=int, default=128)
     p.add_argument("--attention_hidden", type=int, default=64)
     p.add_argument("--num_neg", type=int, default=5)
+    p.add_argument("--entropy_coef", type=float, default=0.0, help="注意力熵正则系数, 对抗注意力塌缩")
+    p.add_argument("--feat_dropout", type=float, default=0.0, help="侧信息特征 dropout 概率(置 UNK)")
+    p.add_argument("--attention_temperature", type=float, default=1.0, help="注意力温度, >1 更平滑")
     p.add_argument("--batch_size", type=int, default=4096)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -87,6 +90,9 @@ def main():
         lr=args.lr,
         num_neg=args.num_neg,
         tie_context=not args.no_context_tie,
+        entropy_coef=args.entropy_coef,
+        feat_dropout=args.feat_dropout,
+        attention_temperature=args.attention_temperature,
         seed=args.seed,
         device=device,
     )

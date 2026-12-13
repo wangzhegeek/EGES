@@ -48,6 +48,9 @@ class EGESTrainer:
         num_neg: int = 5,
         neg_power: float = 0.75,
         tie_context: bool = True,
+        entropy_coef: float = 0.0,
+        feat_dropout: float = 0.0,
+        attention_temperature: float = 1.0,
         seed: int = 42,
         device: torch.device | None = None,
         distributed: bool = False,
@@ -57,6 +60,7 @@ class EGESTrainer:
         self.num_neg = num_neg
         self.seed = seed
         self.distributed = distributed
+        self.entropy_coef = float(entropy_coef)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self.model = EGESModel(
@@ -65,6 +69,9 @@ class EGESTrainer:
             embedding_dim=embedding_dim,
             attention_hidden=attention_hidden,
             tie_context=tie_context,
+            entropy_coef=entropy_coef,
+            feat_dropout=feat_dropout,
+            attention_temperature=attention_temperature,
         ).to(self.device)
 
         if distributed:
@@ -118,11 +125,14 @@ class EGESTrainer:
                 center = center.to(self.device, non_blocking=True)
                 context = context.to(self.device, non_blocking=True)
                 feats = self._feat_matrix[center]
-                h, _ = self.model(center, feats)
+                h, att = self.model(center, feats)
                 negs = self._neg_table[
                     torch.randint(T, (center.numel(), self.num_neg), device=self.device)
                 ]
                 loss = self._raw().sgns_loss(h, context, negs)
+                if self.entropy_coef > 0:
+                    # 熵正则: 鼓励注意力分布不过度集中 (对抗塌缩)
+                    loss = loss - self.entropy_coef * self._raw().attention_entropy(att).mean()
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 5.0)

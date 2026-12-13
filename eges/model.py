@@ -33,12 +33,18 @@ class EGESModel(nn.Module):
         embedding_dim: int = 128,
         attention_hidden: int = 64,
         tie_context: bool = True,
+        entropy_coef: float = 0.0,       # 注意力熵正则系数 (>0 鼓励注意力不塌缩)
+        feat_dropout: float = 0.0,       # 训练时侧信息特征置 UNK 的概率
+        attention_temperature: float = 1.0,
     ):
         super().__init__()
         self.num_nodes = num_nodes
         self.embedding_dim = embedding_dim
         self.num_feats = 1 + len(side_vocab_sizes)   # 商品自身 + S 个侧信息
         self.tie_context = tie_context
+        self.entropy_coef = float(entropy_coef)
+        self.feat_dropout = float(feat_dropout)
+        self.attention_temperature = float(attention_temperature)
 
         # 商品自身嵌入 (也是 H_v 的 h^(0), 并在 tie_context=True 时兼作输出表)
         self.item_embedding = nn.Embedding(num_nodes, embedding_dim)
@@ -73,14 +79,31 @@ class EGESModel(nn.Module):
 
         item_ids:  [B] 内部节点索引
         side_feats:[B,S] 重索引后的侧信息, 0 = UNK
+
+        训练期两个抗塌缩机制:
+        - feat_dropout: 以概率把某些侧信息列置为 UNK(0), 惩罚对单一特征的依赖,
+          迫使模型让其余特征也保持可用;
+        - 温度: logits / T, T > 1 让注意力更平滑.
         """
+        if self.training and self.feat_dropout > 0 and side_feats.numel() > 0:
+            keep = torch.rand(
+                side_feats.shape, device=side_feats.device
+            ) >= self.feat_dropout
+            side_feats = side_feats * keep        # 置 0 = UNK
+
         parts = [self.item_embedding(item_ids)]
         for j, emb in enumerate(self.side_embeddings):
             parts.append(emb(side_feats[:, j]))
         stack = torch.stack(parts, dim=1)                                    # [B,F,D]
-        att = torch.softmax(self.attention_mlp(stack.flatten(1)), dim=-1)   # [B,F]
+        logits = self.attention_mlp(stack.flatten(1))                       # [B,F]
+        att = torch.softmax(logits / self.attention_temperature, dim=-1)    # [B,F]
         h = torch.einsum("bfd,bf->bd", stack, att)                           # [B,D]
         return h, att
+
+    @staticmethod
+    def attention_entropy(att: torch.Tensor) -> torch.Tensor:
+        """每个样本注意力的熵, [B]. 均匀分布 = ln(F), 塌缩 -> 0."""
+        return -(att * torch.log(att + 1e-9)).sum(dim=-1)
 
     def forward(self, item_ids: torch.Tensor, side_feats: torch.Tensor):
         return self.fuse(item_ids, side_feats)
