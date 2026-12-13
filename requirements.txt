@@ -1,12 +1,11 @@
-torch>=1.8.0
-torch-geometric>=2.0.0
-torch-scatter>=2.0.0
-torch-sparse>=0.6.0
-numpy>=1.19.0
-pandas>=1.3.0
-matplotlib>=3.4.0
-scikit-learn>=0.24.0
+torch>=2.0.0
+numpy>=1.24.0
+pandas>=1.5.0
+scikit-learn>=1.0.0
+matplotlib>=3.5.0
 tqdm>=4.62.0
-networkx>=2.6.0
-joblib>=1.0.0
-tensorboard>=2.7.0
+
+# 可选: GPU 加速随机游走 (默认后端, 未安装时自动回退纯 numpy 多进程)
+# 版本需与本机 torch/CUDA 匹配, 见 https://data.pyg.org/whl/
+# pip install torch_cluster -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
+torch_cluster>=1.6.0
